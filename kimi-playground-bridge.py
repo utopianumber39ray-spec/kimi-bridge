@@ -32,6 +32,15 @@ def _default_models():
             "context": 262144,
             "max_out": 65536,
         },
+        "thinkingmachines/inkling-2-small": {
+            "page": "https://build.nvidia.com/thinkingmachines/inkling-2-small/playground",
+            "slug": "inkling-2-small",
+            "fnid": "97c53807-9719-4603-83df-0c02300c98c5",
+            "org": "qc69jvmznzxy",
+            "context": 1048576,
+            "max_out": 65536,
+            "drop_none_effort": True,
+        },
     }
 
 
@@ -64,7 +73,8 @@ def resolve_model(name):
 
 
 def upstream_for(cfg):
-    return "https://buildapi.ngc.nvidia.com/v2/predict/models/qc69jvmznzxy/" + cfg["slug"]
+    org = cfg.get("org") or "qc69jvmznzxy"
+    return "https://buildapi.ngc.nvidia.com/v2/predict/models/" + org + "/" + cfg["slug"]
 PORT = int(os.environ.get("KIMI_BRIDGE_PORT", "8120"))
 TOTAL_TIMEOUT = float(os.environ.get("KIMI_TIMEOUT", "900"))
 IDLE_TIMEOUT = float(os.environ.get("KIMI_IDLE_TIMEOUT", "120"))
@@ -407,6 +417,10 @@ PAYLOAD_TRIGGER = int(os.environ.get("KIMI_PAYLOAD_TRIGGER", str(8 * 1024 * 1024
 PAYLOAD_BUDGET = int(os.environ.get("KIMI_PAYLOAD_BUDGET", str(9 * 1024 * 1024)))
 PAYLOAD_PLACEHOLDER = "[earlier content omitted: request exceeded the playground payload limit]"
 
+# Conversation history truncation: keep only the most recent N messages
+# (plus the system message) to avoid NVIDIA Playground's 422 Unprocessable Content error
+MAX_HISTORY_MESSAGES = int(os.environ.get("KIMI_MAX_HISTORY_MESSAGES", "20"))
+
 
 def _part_bytes(part):
     if not isinstance(part, dict):
@@ -528,6 +542,17 @@ def trim_images(messages, limit=MAX_IMAGES):
 def build_upstream_body(req, model_id=MODEL, model_cfg=None):
     model_cfg = model_cfg or MODELS.get(model_id) or {}
     src = trim_images(req.get("messages") or [])
+    # Truncate conversation history to avoid NVIDIA Playground 422 Unprocessable Content
+    max_hist = MAX_HISTORY_MESSAGES
+    if max_hist > 0 and len(src) > max_hist:
+        # Keep system message + most recent messages
+        system_msgs = [m for m in src if m.get("role") == "system"]
+        other_msgs = [m for m in src if m.get("role") != "system"]
+        keep = max_hist - len(system_msgs)
+        if keep > 0:
+            src = system_msgs + other_msgs[-keep:]
+        else:
+            src = system_msgs[:max_hist]
     effort = req.get("reasoning_effort") or os.environ.get("KIMI_DEFAULT_EFFORT", "none")
     requested = req.get("max_tokens") or req.get("max_completion_tokens")
     model_cap = int(model_cfg.get("max_out") or 65536)
