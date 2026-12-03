@@ -88,7 +88,7 @@ _slots = threading.BoundedSemaphore(CONCURRENCY)
 PER_MODEL_CONCURRENCY = {}
 _model_slots = {}
 OVERLOAD_ATTEMPTS = max(1, int(os.environ.get("KIMI_OVERLOAD_ATTEMPTS", "2")))
-DUMP_DIR = os.environ.get("KIMI_DUMP_DIR", "")
+DUMP_DIR = os.environ.get("KIMI_DUMP_DIR", "/tmp/kimi-dump")
 
 
 def dump(kind, data):
@@ -539,6 +539,71 @@ def trim_images(messages, limit=MAX_IMAGES):
     return list(reversed(out))
 
 
+def _sanitize_tool_history(messages):
+    """Drop orphan tool traffic after history truncation or payload trimming.
+
+    NVIDIA rejects a `role=tool` message whose `tool_call_id` has no matching
+    assistant `tool_calls` id, and it also rejects an assistant `tool_calls`
+    entry whose required tool response was removed. Truncating a long history
+    can create either shape, so make the remaining conversation valid OpenAI
+    tool-call sequencing instead of retrying the same malformed body.
+    """
+    kept = []
+    open_ids = []  # ids introduced by the current assistant tool-call block
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "tool":
+            tool_call_id = msg.get("tool_call_id")
+            if tool_call_id in open_ids:
+                kept.append(msg)
+                open_ids.remove(tool_call_id)
+            # Orphan tool responses are invalid and are dropped.
+            continue
+
+        # Any non-tool message ends the current assistant tool-call block.
+        open_ids = []
+        kept.append(msg)
+        if role == "assistant":
+            for call in msg.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                call_id = call.get("id")
+                if call_id and call_id not in open_ids:
+                    open_ids.append(call_id)
+
+    satisfied = {
+        msg.get("tool_call_id")
+        for msg in kept
+        if msg.get("role") == "tool" and msg.get("tool_call_id")
+    }
+
+    # Filter calls whose matching response was dropped. Do not mutate input.
+    out = []
+    for original in kept:
+        msg = dict(original)
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            calls = []
+            seen = set()
+            for call in msg.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                call_id = call.get("id")
+                if not call_id or call_id in seen or call_id not in satisfied:
+                    continue
+                calls.append(call)
+                seen.add(call_id)
+            if calls:
+                msg["tool_calls"] = calls
+            else:
+                msg.pop("tool_calls", None)
+        elif msg.get("role") == "assistant" and not msg.get("tool_calls"):
+            msg.pop("tool_calls", None)
+        out.append(msg)
+    return out
+
+
 def build_upstream_body(req, model_id=MODEL, model_cfg=None):
     model_cfg = model_cfg or MODELS.get(model_id) or {}
     src = trim_images(req.get("messages") or [])
@@ -553,6 +618,8 @@ def build_upstream_body(req, model_id=MODEL, model_cfg=None):
             src = system_msgs + other_msgs[-keep:]
         else:
             src = system_msgs[:max_hist]
+    # Truncation may have removed one half of an assistant/tool pair.
+    src = _sanitize_tool_history(src)
     effort = req.get("reasoning_effort") or os.environ.get("KIMI_DEFAULT_EFFORT", "none")
     requested = req.get("max_tokens") or req.get("max_completion_tokens")
     model_cap = int(model_cfg.get("max_out") or 65536)
@@ -582,7 +649,10 @@ def build_upstream_body(req, model_id=MODEL, model_cfg=None):
     for k in ("tools", "tool_choice", "response_format", "parallel_tool_calls"):
         if req.get(k) is not None:
             body[k] = req[k]
-    return fit_payload_budget(body)
+    body = fit_payload_budget(body)
+    # Payload trimming can also remove tool responses; never send orphaned calls.
+    body["messages"] = _sanitize_tool_history(body.get("messages") or [])
+    return body
 
 
 def _sse_is_finished(buf):
@@ -664,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
         except CdpError as e:
             log(f"upstream failure: {e}")
             self._fail(503, str(e))
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             log("client disconnected")
         except Exception as e:  # noqa: BLE001
             log(f"error: {e!r}")
@@ -691,7 +761,7 @@ class Handler(BaseHTTPRequestHandler):
         page_url = cfg["page"]
         t0 = time.time()
         body = build_upstream_body(req, model_id, cfg)
-        log(f"request model={model_id} msgs={len(body['messages'])} stream={want_stream} effort={body.get('reasoning_effort','none')} tools={len(body.get('tools') or [])}")
+        log(f"request model={model_id} msgs={len(body['messages'])} bytes={len(json.dumps(body).encode())} stream={want_stream} effort={body.get('reasoning_effort','none')} tools={len(body.get('tools') or [])}")
         if body.get("tools") and not _seen_tools[0]:
             _seen_tools[0] = True
             log("tool names: " + ", ".join((t.get("function") or {}).get("name", "?")
@@ -714,10 +784,11 @@ class Handler(BaseHTTPRequestHandler):
 
             stream = self._open(want_stream, req)
             ok = False
-            last = "upstream rejected the request"
+            last = "NVIDIA Playground rejected the request; no successful upstream response"
             for attempt in range(OVERLOAD_ATTEMPTS):
                 self._captcha_error = False
                 self._retryable = False
+                self._err422 = False
                 self._stream_started = False
                 self._tool_ids = {}
                 self._norm_pending = ""
@@ -751,6 +822,30 @@ class Handler(BaseHTTPRequestHandler):
                         cdp.reload_page()
                     time.sleep(1.0 + attempt)
                     continue
+                if self._err422:
+                    # NVIDIA can reject a request before emitting any output.
+                    # Retry only when no bytes have reached the client, with a
+                    # fresh captcha token and a clean captcha context. Never
+                    # retry a mid-stream request: that would duplicate output.
+                    # Do not claim the upstream cause is known; NVIDIA's error
+                    # body is sometimes truncated and contains no reason.
+                    last = ("NVIDIA Playground rejected the request (HTTP 422) "
+                            "after %d attempt(s); no local rejection reason was provided"
+                            % OVERLOAD_ATTEMPTS)
+                    with _cache_lock:
+                        n = len(_pool)
+                        _pool.clear()
+                    log("upstream 422; dropped %d cached tokens, retrying with fresh token" % n)
+                    if attempt >= OVERLOAD_ATTEMPTS - 1:
+                        break
+                    try:
+                        cdp.reload_page()
+                    except Exception as reload_error:  # noqa: BLE001
+                        # A reload failure must not hide the original 422 or
+                        # corrupt the client response; retry minting anyway.
+                        log("captcha context reload failed after 422: %r" % (reload_error,))
+                    time.sleep(2.0)
+                    continue
                 if self._retryable:
                     last = "NVIDIA inference pool is saturated (HTTP 5xx), try again in a minute"
                     if attempt == OVERLOAD_ATTEMPTS - 1:
@@ -759,7 +854,7 @@ class Handler(BaseHTTPRequestHandler):
                     log(f"upstream overloaded; retrying in {delay}s")
                     time.sleep(delay)
                     continue
-                last = "upstream rejected the request"
+                last = "NVIDIA Playground rejected the request; no successful upstream response"
                 break
             if not ok:
                 raise CdpError(last)
@@ -783,6 +878,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _relay(self, cdp, body, token, binding, stream, want_stream, upstream=UPSTREAM, fnid=FUNCTION_ID):
         cdp.call("Runtime.addBinding", name=binding)
+        dump("upstream", json.dumps(body, ensure_ascii=False))
         js = STREAM_JS % {
             "binding": json.dumps(binding),
             "url": json.dumps(upstream),
@@ -863,10 +959,30 @@ class Handler(BaseHTTPRequestHandler):
                 break
             if payload.startswith("__ERR__"):
                 detail = payload[7:]
-                log(f"upstream error: {detail[:200]}")
+                if detail.startswith("422"):
+                    log(f"upstream error: 422 Unprocessable Content (body {len(json.dumps(body).encode())} bytes, ~{len(json.dumps(body).encode()) // 4} est tokens, msgs={len(body.get('messages') or [])}) :: {detail[:400]}")
+                else:
+                    log(f"upstream error: {detail[:1000]}")
                 if detail.startswith("400") and ("Captcha" in detail or "Token is invalid" in detail):
                     self._captcha_error = True
-                    return False if not started else True
+                    if not started:
+                        return False
+                    # A captcha error after output cannot be retried without
+                    # duplicating output, but the SSE stream must still be
+                    # terminated cleanly instead of leaving malformed chunked
+                    # HTTP. No retry is attempted on this path.
+                    if want_stream:
+                        err = {"error": {"message": detail[:300], "type": "upstream_error"}}
+                        self._chunk_write("data: " + json.dumps(err) + "\n\n")
+                        self._chunk_end()
+                    return False
+                if detail.startswith("422"):
+                    self._err422 = True
+                    if want_stream and started:
+                        err = {"error": {"message": detail[:300], "type": "upstream_error"}}
+                        self._chunk_write("data: " + json.dumps(err) + "\n\n")
+                        self._chunk_end()
+                    return False
                 if detail.startswith(("429", "500", "502", "503", "504")) or "Pool#acquire" in detail:
                     self._retryable = True
                 if want_stream and started:
@@ -970,12 +1086,6 @@ class Handler(BaseHTTPRequestHandler):
             for frag in frags:
                 out.append("data: " + json.dumps(frag) + "\n\n")
         return "".join(out)
-
-
-
-    def _chunk_end(self):
-        self.wfile.write(b"0\r\n\r\n")
-        self.wfile.flush()
 
     @staticmethod
     def _merge_sse(text, body):
