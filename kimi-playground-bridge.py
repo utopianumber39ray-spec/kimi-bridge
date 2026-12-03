@@ -421,9 +421,10 @@ PAYLOAD_PLACEHOLDER = "[earlier content omitted: request exceeded the playground
 
 # Per-model payload limits (bytes). Some NVIDIA functions have much lower
 # practical limits than the 10 MB HTTP limit. inkling-2-small function
-# 97c53807-... rejects at ~120 KB. These override the global trigger/budget.
+# 97c53807-... rejects at ~85 KB for conversations with tools+effort=high.
+# These override the global trigger/budget.
 MODEL_PAYLOAD_LIMITS = {
-    "thinkingmachines/inkling-2-small": {"trigger": 90 * 1024, "budget": 100 * 1024},
+    "thinkingmachines/inkling-2-small": {"trigger": 70 * 1024, "budget": 75 * 1024},
 }
 
 # Conversation history truncation: keep only the most recent N messages
