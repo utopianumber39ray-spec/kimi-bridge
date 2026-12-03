@@ -1,19 +1,33 @@
 #!/usr/bin/env python3
-"""Watchdog for Kimi Bridge - monitors logs and restarts browser on 422/529 errors."""
+"""Watchdog for Kimi Bridge - restarts browser ONLY on actual browser failures.
+
+422/529 from NVIDIA upstream are NOT browser failures — they are API rejections
+that the bridge handles with retries and fresh captcha tokens. Restarting the
+browser on 422 breaks the CDP connection and causes "Connection to remote host
+was lost" for in-flight requests.
+
+Only restart on genuine browser/playground failures:
+- "playground page did not load hCaptcha" — page/captcha context is broken
+- CDP/WebSocket connection errors — browser crashed or CDP port died
+"""
 import re
 import subprocess
 import sys
 import time
 
-LOG_PATTERNS = [
-    r"upstream error: 422",
-    r"upstream error: 529",
-    r"HTTP 422",
-    r"HTTP 529",
+# Patterns that indicate the BROWSER/PLAYGROUND is broken, not NVIDIA's API.
+BROWSER_FAILURE_PATTERNS = [
+    r"playground page did not load hCaptcha",
+    r"WebSocketConnectionClosedException",
+    r"Connection to remote host was lost",
+    r"cdp.*no reply",
+    r"cdp.*Connection refused",
+    r"hCaptcha mint failed",
+    r"Page\.navigate.*timeout",
 ]
 
 def check_logs(since):
-    """Check only new logs for error patterns."""
+    """Check only new logs for browser failure patterns."""
     try:
         since_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since))
         result = subprocess.run(
@@ -21,8 +35,8 @@ def check_logs(since):
             capture_output=True, text=True, timeout=10
         )
         log_text = result.stdout
-        for pattern in LOG_PATTERNS:
-            if re.search(pattern, log_text):
+        for pattern in BROWSER_FAILURE_PATTERNS:
+            if re.search(pattern, log_text, re.IGNORECASE):
                 return True, pattern
         return False, None
     except Exception as e:
@@ -43,9 +57,9 @@ def restart_browser():
         return False
 
 def main():
-    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Kimi Bridge Watchdog started")
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Kimi Bridge Watchdog started (browser-failure only)")
     last_restart = 0.0
-    restart_cooldown = 60.0  # shorter cooldown: 422 bursts need faster browser reset
+    restart_cooldown = 60.0
     last_checked = time.time() - 1
 
     while True:
@@ -53,10 +67,9 @@ def main():
             found, pattern = check_logs(last_checked)
             last_checked = time.time()
             if found:
-                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Detected new error pattern: {pattern}", flush=True)
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Detected browser failure pattern: {pattern}", flush=True)
 
                 now = time.time()
-                # Restart on any 422/529 detection; cooldown prevents restart loops.
                 if now - last_restart > restart_cooldown:
                     last_restart = now
                     if restart_browser():
@@ -65,7 +78,7 @@ def main():
         except Exception as e:
             print(f"Watchdog error: {e}", file=sys.stderr, flush=True)
 
-        time.sleep(10)  # Check every 10 seconds for faster response to 422 bursts
+        time.sleep(10)
 
 
 if __name__ == "__main__":
