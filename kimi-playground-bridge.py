@@ -419,6 +419,13 @@ PAYLOAD_TRIGGER = int(os.environ.get("KIMI_PAYLOAD_TRIGGER", str(8 * 1024 * 1024
 PAYLOAD_BUDGET = int(os.environ.get("KIMI_PAYLOAD_BUDGET", str(9 * 1024 * 1024)))
 PAYLOAD_PLACEHOLDER = "[earlier content omitted: request exceeded the playground payload limit]"
 
+# Per-model payload limits (bytes). Some NVIDIA functions have much lower
+# practical limits than the 10 MB HTTP limit. inkling-2-small function
+# 97c53807-... rejects at ~120 KB. These override the global trigger/budget.
+MODEL_PAYLOAD_LIMITS = {
+    "thinkingmachines/inkling-2-small": {"trigger": 90 * 1024, "budget": 100 * 1024},
+}
+
 # Conversation history truncation: keep only the most recent N messages
 # (plus the system message) to avoid NVIDIA Playground's 422 Unprocessable Content error
 MAX_HISTORY_MESSAGES = int(os.environ.get("KIMI_MAX_HISTORY_MESSAGES", "20"))
@@ -442,14 +449,22 @@ def _msg_bytes(msg):
     return len(str(content or "")) + 64
 
 
-def fit_payload_budget(body, budget=PAYLOAD_BUDGET, trigger=PAYLOAD_TRIGGER):
+def fit_payload_budget(body, model_id=None, budget=PAYLOAD_BUDGET, trigger=PAYLOAD_TRIGGER):
     """Shrink `body['messages']` until the serialized request fits `budget`.
 
     No-op unless the body already exceeds `trigger` (8 MB): below that the
     request is forwarded as-is. Strategy: blank the largest base64 images first
     (newest kept), then drop the oldest history turns. A text placeholder
     preserves conversational context.
+
+    Per-model limits (MODEL_PAYLOAD_LIMITS) override global trigger/budget for
+    functions with lower practical limits (e.g., inkling-2-small ~120 KB).
     """
+    if model_id and model_id in MODEL_PAYLOAD_LIMITS:
+        limits = MODEL_PAYLOAD_LIMITS[model_id]
+        trigger = limits.get("trigger", trigger)
+        budget = limits.get("budget", budget)
+
     def total():
         try:
             return len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
@@ -651,7 +666,7 @@ def build_upstream_body(req, model_id=MODEL, model_cfg=None):
     for k in ("tools", "tool_choice", "response_format", "parallel_tool_calls"):
         if req.get(k) is not None:
             body[k] = req[k]
-    body = fit_payload_budget(body)
+    body = fit_payload_budget(body, model_id=model_id)
     # Payload trimming can also remove tool responses; never send orphaned calls.
     body["messages"] = _sanitize_tool_history(body.get("messages") or [])
     return body
