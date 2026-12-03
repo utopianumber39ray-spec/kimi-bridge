@@ -44,9 +44,8 @@ def restart_browser():
 
 def main():
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Kimi Bridge Watchdog started")
-    consecutive_failures = 0
     last_restart = 0.0
-    restart_cooldown = 300.0
+    restart_cooldown = 60.0  # shorter cooldown: 422 bursts need faster browser reset
     last_checked = time.time() - 1
 
     while True:
@@ -55,21 +54,18 @@ def main():
             last_checked = time.time()
             if found:
                 print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Detected new error pattern: {pattern}", flush=True)
-                consecutive_failures += 1
 
                 now = time.time()
-                # Restart only on real 422/529 events, and never while already cooling down.
+                # Restart on any 422/529 detection; cooldown prevents restart loops.
                 if now - last_restart > restart_cooldown:
-                    last_restart = now  # reserve cooldown even if restart command times out
+                    last_restart = now
                     if restart_browser():
-                        consecutive_failures = 0
-            else:
-                consecutive_failures = 0
+                        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Browser restarted due to {pattern}", flush=True)
 
         except Exception as e:
             print(f"Watchdog error: {e}", file=sys.stderr, flush=True)
 
-        time.sleep(30)  # Check every 30 seconds for new events only
+        time.sleep(10)  # Check every 10 seconds for faster response to 422 bursts
 
 
 if __name__ == "__main__":

@@ -87,7 +87,9 @@ _slots = threading.BoundedSemaphore(CONCURRENCY)
 # saturates; other models keep the global limit.
 PER_MODEL_CONCURRENCY = {}
 _model_slots = {}
-OVERLOAD_ATTEMPTS = max(1, int(os.environ.get("KIMI_OVERLOAD_ATTEMPTS", "2")))
+# NVIDIA Playground intermittently returns 422 for identical valid requests.
+# More attempts with exponential backoff ride out the transient bursts.
+OVERLOAD_ATTEMPTS = max(1, int(os.environ.get("KIMI_OVERLOAD_ATTEMPTS", "5")))
 DUMP_DIR = os.environ.get("KIMI_DUMP_DIR", "/tmp/kimi-dump")
 
 
@@ -823,12 +825,12 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(1.0 + attempt)
                     continue
                 if self._err422:
-                    # NVIDIA can reject a request before emitting any output.
-                    # Retry only when no bytes have reached the client, with a
-                    # fresh captcha token and a clean captcha context. Never
-                    # retry a mid-stream request: that would duplicate output.
-                    # Do not claim the upstream cause is known; NVIDIA's error
-                    # body is sometimes truncated and contains no reason.
+                    # NVIDIA Playground intermittently returns 422 for identical
+                    # valid requests. The error body is often truncated and gives
+                    # no actionable reason. Retry with fresh token and exponential
+                    # backoff. Do NOT reload the page here — it breaks the hCaptcha
+                    # context and causes "playground page did not load hCaptcha".
+                    # The watchdog will restart the browser if 422s persist.
                     last = ("NVIDIA Playground rejected the request (HTTP 422) "
                             "after %d attempt(s); no local rejection reason was provided"
                             % OVERLOAD_ATTEMPTS)
@@ -838,13 +840,9 @@ class Handler(BaseHTTPRequestHandler):
                     log("upstream 422; dropped %d cached tokens, retrying with fresh token" % n)
                     if attempt >= OVERLOAD_ATTEMPTS - 1:
                         break
-                    try:
-                        cdp.reload_page()
-                    except Exception as reload_error:  # noqa: BLE001
-                        # A reload failure must not hide the original 422 or
-                        # corrupt the client response; retry minting anyway.
-                        log("captcha context reload failed after 422: %r" % (reload_error,))
-                    time.sleep(2.0)
+                    delay = 2 ** attempt  # 2s, 4s, 8s, 16s...
+                    log("upstream 422; backing off %ds before retry %d/%d" % (delay, attempt + 2, OVERLOAD_ATTEMPTS))
+                    time.sleep(delay)
                     continue
                 if self._retryable:
                     last = "NVIDIA inference pool is saturated (HTTP 5xx), try again in a minute"
