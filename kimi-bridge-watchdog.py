@@ -1,87 +1,76 @@
 #!/usr/bin/env python3
-"""Watch the Kimi bridge and its background NVIDIA Playground page.
-
-If the browser/CDP/page or the bridge health probe fails, restart the browser
-first (so its logged-in playground page is recreated), then restart the bridge.
-No DSH service or Cloudflare tunnel is touched.
-"""
-import json
-import os
+"""Watchdog for Kimi Bridge - monitors logs and restarts browser on 422/529 errors."""
+import re
 import subprocess
+import sys
 import time
-import urllib.request
 
-CDP = "http://127.0.0.1:9333"
-BROWSER = "nv-playground-browser.service"
-BRIDGE = "kimi-playground.service"
-BRIDGE_URL = "http://127.0.0.1:8120/v1/health"
-PAGE_PATH = "/moonshotai/kimi-k3_1-pro/playground"
+LOG_PATTERNS = [
+    r"upstream error: 422",
+    r"upstream error: 529",
+    r"HTTP 422",
+    r"HTTP 529",
+]
 
-
-def ctl(*args):
-    env = dict(os.environ, XDG_RUNTIME_DIR=os.environ.get(
-        "XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()))
-    return subprocess.run(["systemctl", "--user", *args], env=env,
-                          capture_output=True, text=True, timeout=120)
-
-
-def page_ok():
+def check_logs(since):
+    """Check only new logs for error patterns."""
     try:
-        with urllib.request.urlopen(CDP + "/json/list", timeout=6) as r:
-            tabs = json.load(r)
-    except Exception:
-        return False
-    return any(
-        t.get("type") == "page"
-        and PAGE_PATH in t.get("url", "")
-        for t in tabs
-    )
+        since_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since))
+        result = subprocess.run(
+            ["journalctl", "--user", "-u", "kimi-playground.service", "--since", since_text, "--no-pager"],
+            capture_output=True, text=True, timeout=10
+        )
+        log_text = result.stdout
+        for pattern in LOG_PATTERNS:
+            if re.search(pattern, log_text):
+                return True, pattern
+        return False, None
+    except Exception as e:
+        print(f"Log check failed: {e}", file=sys.stderr)
+        return False, None
 
-
-def bridge_ok():
+def restart_browser():
+    """Restart the nv-playground-browser service."""
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Restarting nv-playground-browser.service...", flush=True)
     try:
-        with urllib.request.urlopen(BRIDGE_URL, timeout=6) as r:
-            return bool(json.load(r).get("ok"))
-    except Exception:
+        subprocess.run(["systemctl", "--user", "restart", "nv-playground-browser.service"],
+                       check=True, timeout=90)
+        time.sleep(5)  # nv-browser-harden.service start-post restores cookies; don't restart again immediately
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Browser restart complete", flush=True)
+        return True
+    except Exception as e:
+        print(f"Browser restart failed: {e}", file=sys.stderr, flush=True)
         return False
-
-
-def restart_pair():
-    print("Restarting background browser and Kimi bridge", flush=True)
-    ctl("reset-failed", BROWSER, BRIDGE)
-    ctl(BROWSER, "restart")
-    deadline = time.time() + 120
-    while time.time() < deadline and not page_ok():
-        time.sleep(2)
-    ctl("restart", BRIDGE)
-    for _ in range(30):
-        if page_ok() and bridge_ok():
-            print("recovered: browser page and bridge healthy")
-            return 0
-        time.sleep(2)
-    print("recovery incomplete; check systemctl --user status nv-playground-browser kimi-playground")
-    return 1
-
 
 def main():
-    if not page_ok() or not bridge_ok():
-        print("browser or bridge unhealthy; restarting both")
-        ctl("reset-failed", BROWSER, BRIDGE)
-        ctl("restart", BROWSER)
-        deadline = time.time() + 120
-        while time.time() < deadline and not page_ok():
-            time.sleep(2)
-        ctl("restart", BRIDGE)
-        for _ in range(30):
-            if page_ok() and bridge_ok():
-                print("recovered: background page and bridge healthy")
-                return 0
-            time.sleep(2)
-        print("recovery incomplete; check service logs")
-        return 1
-    print("ok: bridge and background NVIDIA page healthy")
-    return 0
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Kimi Bridge Watchdog started")
+    consecutive_failures = 0
+    last_restart = 0.0
+    restart_cooldown = 300.0
+    last_checked = time.time() - 1
+
+    while True:
+        try:
+            found, pattern = check_logs(last_checked)
+            last_checked = time.time()
+            if found:
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Detected new error pattern: {pattern}", flush=True)
+                consecutive_failures += 1
+
+                now = time.time()
+                # Restart only on real 422/529 events, and never while already cooling down.
+                if now - last_restart > restart_cooldown:
+                    last_restart = now  # reserve cooldown even if restart command times out
+                    if restart_browser():
+                        consecutive_failures = 0
+            else:
+                consecutive_failures = 0
+
+        except Exception as e:
+            print(f"Watchdog error: {e}", file=sys.stderr, flush=True)
+
+        time.sleep(30)  # Check every 30 seconds for new events only
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
