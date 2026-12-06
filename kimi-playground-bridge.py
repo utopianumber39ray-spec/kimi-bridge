@@ -427,9 +427,13 @@ MODEL_PAYLOAD_LIMITS = {
     "thinkingmachines/inkling-2-small": {"trigger": 70 * 1024, "budget": 75 * 1024},
 }
 
-# Conversation history truncation: keep only the most recent N messages
-# (plus the system message) to avoid NVIDIA Playground's 422 Unprocessable Content error
-MAX_HISTORY_MESSAGES = int(os.environ.get("KIMI_MAX_HISTORY_MESSAGES", "20"))
+# Conversation history truncation by message COUNT: disabled by default.
+# A hard message cap silently discards the start of long agent sessions
+# (system prompt, task setup, early decisions) for BOTH models — that is what
+# broke long conversations after Dec 3. NVIDIA's 422 tracks *payload bytes*,
+# not message count, so byte trimming in fit_payload_budget() is the mechanism
+# that actually avoids 422. Set KIMI_MAX_HISTORY_MESSAGES=N to re-enable a cap.
+MAX_HISTORY_MESSAGES = int(os.environ.get("KIMI_MAX_HISTORY_MESSAGES", "0"))
 
 
 def _part_bytes(part):
@@ -476,6 +480,7 @@ def fit_payload_budget(body, model_id=None, budget=PAYLOAD_BUDGET, trigger=PAYLO
         return body
     before = total()
     msgs = list(body.get("messages") or [])
+    dropped = 0
 
     # Pass 1: replace the largest embedded images with a placeholder.
     imgs = []
@@ -497,6 +502,7 @@ def fit_payload_budget(body, model_id=None, budget=PAYLOAD_BUDGET, trigger=PAYLO
     while total() > budget and len(msgs) > 2:
         for k, m in enumerate(msgs):
             if m.get("role") != "system":
+                dropped += 1
                 msgs = msgs[:k] + msgs[k + 1:]
                 break
         else:
@@ -532,7 +538,7 @@ def fit_payload_budget(body, model_id=None, budget=PAYLOAD_BUDGET, trigger=PAYLO
             msgs[i] = {**msgs[i], "content": parts}
         body = {**body, "messages": msgs}
 
-    log("payload trimmed: %d -> %d bytes (budget %d)" % (before, total(), budget))
+    log("payload trimmed: %d -> %d bytes (budget %d), dropped %d message(s) to fit NVCF limit" % (before, total(), budget, dropped))
     return body
 
 
@@ -625,7 +631,9 @@ def _sanitize_tool_history(messages):
 def build_upstream_body(req, model_id=MODEL, model_cfg=None):
     model_cfg = model_cfg or MODELS.get(model_id) or {}
     src = trim_images(req.get("messages") or [])
-    # Truncate conversation history to avoid NVIDIA Playground 422 Unprocessable Content
+    # Optional cap on message COUNT (disabled by default; byte budget below is
+    # the real guard against NVCF's 422). Kept only as an emergency lever via
+    # KIMI_MAX_HISTORY_MESSAGES for experimentation.
     max_hist = MAX_HISTORY_MESSAGES
     if max_hist > 0 and len(src) > max_hist:
         # Keep system message + most recent messages
@@ -847,9 +855,11 @@ class Handler(BaseHTTPRequestHandler):
                     # backoff. Do NOT reload the page here — it breaks the hCaptcha
                     # context and causes "playground page did not load hCaptcha".
                     # The watchdog will restart the browser if 422s persist.
-                    last = ("NVIDIA Playground rejected the request (HTTP 422) "
-                            "after %d attempt(s); no local rejection reason was provided"
-                            % OVERLOAD_ATTEMPTS)
+                    last = ("NVIDIA Playground rejected the request (HTTP 422) after %d attempt(s) "
+                            "(model=%s, %d messages, %d bytes). NVIDIA's NVCF gateway rejected the request body; "
+                            "inkling-2-small's playground endpoint enforces a payload limit far below the kimi-k3.1-pro path. "
+                            "Shorten the conversation or use the NIM API path."
+                            % (OVERLOAD_ATTEMPTS, model_id, len(body.get('messages') or []), len(json.dumps(body).encode())))
                     with _cache_lock:
                         n = len(_pool)
                         _pool.clear()
