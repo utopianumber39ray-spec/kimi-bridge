@@ -454,16 +454,112 @@ def _msg_bytes(msg):
     return len(str(content or "")) + 64
 
 
+COMPACT_ENABLED = os.environ.get("KIMI_COMPACT", "1") != "0"
+COMPACT_TAIL_FRAC = float(os.environ.get("KIMI_COMPACT_TAIL_FRAC", "0.55"))
+COMPACT_DIGEST_MAX = int(os.environ.get("KIMI_COMPACT_DIGEST_MAX", str(16 * 1024)))
+COMPACT_MIN_MSGS = int(os.environ.get("KIMI_COMPACT_MIN_MSGS", "20"))
+
+
+def _msg_text(m):
+    c = m.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        parts = []
+        for p in c:
+            if isinstance(p, dict):
+                if p.get("type") == "text":
+                    parts.append(str(p.get("text") or ""))
+                elif p.get("type") in ("image_url", "input_image"):
+                    parts.append("[image]")
+        return "\n".join(parts)
+    return ""
+
+
+def _clip(s, n):
+    s = (s or "").strip()
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def compact_history(msgs, budget):
+    """Replace the oldest messages with one deterministic digest message.
+
+    Keeps the system prompt plus a verbatim recent tail that fits
+    COMPACT_TAIL_FRAC of the payload budget. Everything older is condensed
+    into a single user-role message containing the original task statement,
+    the user's later messages (clipped), a tool-usage histogram and counts.
+    No extra model call, no network, same trust boundary as the request
+    itself. Returns (new_msgs, did_compact).
+    """
+    if not COMPACT_ENABLED:
+        return msgs, False
+    system_msgs = [m for m in msgs if m.get("role") == "system"]
+    rest = [m for m in msgs if m.get("role") != "system"]
+    if len(rest) <= COMPACT_MIN_MSGS:
+        return msgs, False
+
+    tail_budget = max(4096, int(budget * COMPACT_TAIL_FRAC))
+    tail, tail_bytes = [], 0
+    for m in reversed(rest):
+        b = _msg_bytes(m)
+        if tail and tail_bytes + b > tail_budget:
+            break
+        tail.append(m)
+        tail_bytes += b
+    tail.reverse()
+    # Never start the kept tail with an orphan tool result.
+    while tail and tail[0].get("role") == "tool":
+        tail.pop(0)
+    old = rest[: len(rest) - len(tail)]
+    if not old:
+        return msgs, False
+
+    first_user = next((m for m in old if m.get("role") == "user"), None)
+    user_msgs = [m for m in old if m.get("role") == "user"]
+    n_assistant = sum(1 for m in old if m.get("role") == "assistant")
+    n_tool = sum(1 for m in old if m.get("role") == "tool")
+    tool_counts = {}
+    for m in old:
+        if m.get("role") != "assistant":
+            continue
+        for c in m.get("tool_calls") or []:
+            if isinstance(c, dict):
+                name = (c.get("function") or {}).get("name") or "?"
+                tool_counts[name] = tool_counts.get(name, 0) + 1
+
+    lines = [
+        "[Auto-compacted context: %d earlier message(s) were replaced by this summary to fit the model's request-size limit. "
+        "The verbatim recent conversation follows this message.]" % len(old),
+    ]
+    if first_user is not None:
+        lines.append("Original task (first user message):\n" + _clip(_msg_text(first_user), 4000))
+    later_users = [m for m in user_msgs if m is not first_user]
+    if later_users:
+        lines.append("Later user messages (oldest first):")
+        for m in later_users[-12:]:
+            lines.append("- " + _clip(_msg_text(m), 700).replace("\n", " "))
+    if tool_counts:
+        top = sorted(tool_counts.items(), key=lambda kv: -kv[1])
+        lines.append("Tools used earlier: " + ", ".join("%s×%d" % (k, v) for k, v in top[:15]))
+    lines.append("(%d assistant replies and %d tool results omitted)" % (n_assistant, n_tool))
+    digest = "\n\n".join(lines)
+    if len(digest) > COMPACT_DIGEST_MAX:
+        digest = digest[:COMPACT_DIGEST_MAX] + "…"
+
+    compacted = system_msgs + [{"role": "user", "content": digest}] + tail
+    return compacted, True
+
+
 def fit_payload_budget(body, model_id=None, budget=PAYLOAD_BUDGET, trigger=PAYLOAD_TRIGGER):
     """Shrink `body['messages']` until the serialized request fits `budget`.
 
     No-op unless the body already exceeds `trigger` (8 MB): below that the
     request is forwarded as-is. Strategy: blank the largest base64 images first
-    (newest kept), then drop the oldest history turns. A text placeholder
-    preserves conversational context.
+    (newest kept), compact the oldest history into a digest (see compact_history),
+    then drop oldest history if still over budget.
 
     Per-model limits (MODEL_PAYLOAD_LIMITS) override global trigger/budget for
-    functions with lower practical limits (e.g., inkling-2-small ~120 KB).
+    functions with lower practical limits (e.g., inkling-2-small ~75 KB).
     """
     if model_id and model_id in MODEL_PAYLOAD_LIMITS:
         limits = MODEL_PAYLOAD_LIMITS[model_id]
@@ -498,7 +594,16 @@ def fit_payload_budget(body, model_id=None, budget=PAYLOAD_BUDGET, trigger=PAYLO
         msgs[i] = {**msgs[i], "content": c}
         body = {**body, "messages": msgs}
 
-    # Pass 2: drop the oldest non-system turns until it fits.
+    # Pass 2a: compact the oldest history into a digest instead of dropping it.
+    if COMPACT_ENABLED and total() > budget:
+        before_msgs = len(msgs)
+        compacted, did = compact_history(msgs, budget)
+        if did:
+            msgs = compacted
+            body = {**body, "messages": msgs}
+            log("compacted history: %d -> %d messages (%d -> %d bytes)" % (before_msgs, len(msgs), before, total()))
+
+    # Pass 2b: drop the oldest non-system turns until it fits.
     while total() > budget and len(msgs) > 2:
         for k, m in enumerate(msgs):
             if m.get("role") != "system":
@@ -538,7 +643,8 @@ def fit_payload_budget(body, model_id=None, budget=PAYLOAD_BUDGET, trigger=PAYLO
             msgs[i] = {**msgs[i], "content": parts}
         body = {**body, "messages": msgs}
 
-    log("payload trimmed: %d -> %d bytes (budget %d), dropped %d message(s) to fit NVCF limit" % (before, total(), budget, dropped))
+    if dropped:
+        log("payload trimmed: %d -> %d bytes (budget %d), dropped %d message(s) to fit NVCF limit" % (before, total(), budget, dropped))
     return body
 
 
